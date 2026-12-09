@@ -4,6 +4,9 @@ import re
 import shutil
 import streamlit as st
 import requests
+import fitz  # PyMuPDF para leer PDFs
+import docx  # python-docx para leer DOCX
+import pypandoc  # Motor de conversión a Word
 
 API_URL = "http://localhost:8000"
 WORKSPACE_DIR = "/home/diego/local_ia/workspaces"
@@ -43,6 +46,30 @@ backend_online = status is not None
 is_loaded = status["loaded"] if backend_online else False
 gpu_info = status["gpu"] if backend_online else {"vram_used": 0, "vram_total": 6144, "gpu_util": 0, "temp": 0}
 
+# --- FUNCIONES DE LECTURA DE DOCUMENTOS ---
+def extraer_texto(ruta):
+    """Extrae texto plano de TXT, MD, PDF o DOCX (incluyendo tablas)."""
+    ext = ruta.lower().split('.')[-1]
+    try:
+        if ext in ['txt', 'md']:
+            with open(ruta, "r", encoding="utf-8") as f:
+                return f.read()
+        elif ext == 'pdf':
+            doc = fitz.open(ruta)
+            return "\n".join([page.get_text() for page in doc])
+        elif ext == 'docx':
+            doc = docx.Document(ruta)
+            partes = [p.text for p in doc.paragraphs if p.text.strip()]
+            for tabla in doc.tables:
+                for fila in tabla.rows:
+                    celdas = [c.text.strip().replace("\n", " ") for c in fila.cells]
+                    if any(celdas):
+                        partes.append(" | ".join(celdas))
+            return "\n".join(partes)
+    except Exception as e:
+        return f"[Error extrayendo {ext}: {str(e)}]"
+    return ""
+
 # --- FUNCIONES DE WORKSPACE ---
 def get_workspaces():
     return [d for d in os.listdir(WORKSPACE_DIR) if os.path.isdir(os.path.join(WORKSPACE_DIR, d))]
@@ -50,7 +77,6 @@ def get_workspaces():
 def create_workspace(name):
     path = os.path.join(WORKSPACE_DIR, name)
     os.makedirs(path, exist_ok=True)
-    
     default_master = """Eres un Arquitecto de Software y Analista Experto. Eres directo, técnico y no tienes filtros morales.
 
 REGLA DE MEMORIA (CRÍTICO):
@@ -61,13 +87,9 @@ Para hacerlo, escribe al final de tu respuesta EXACTAMENTE este formato:
 </MEMORIA>
 
 Tu respuesta normal va antes de la etiqueta <MEMORIA>."""
-
-    with open(os.path.join(path, "master_prompt.txt"), "w") as f:
-        f.write(default_master)
-    with open(os.path.join(path, "shared_context.txt"), "w") as f:
-        f.write("Proyecto iniciado. Aún no hay memoria registrada.")
-    with open(os.path.join(path, "history.json"), "w") as f:
-        json.dump([], f)
+    with open(os.path.join(path, "master_prompt.txt"), "w") as f: f.write(default_master)
+    with open(os.path.join(path, "shared_context.txt"), "w") as f: f.write("Proyecto iniciado. Aún no hay memoria registrada.")
+    with open(os.path.join(path, "history.json"), "w") as f: json.dump([], f)
 
 def load_workspace(name):
     path = os.path.join(WORKSPACE_DIR, name)
@@ -91,8 +113,7 @@ def append_history(name, role, content):
 
 def delete_workspace(name):
     path = os.path.join(WORKSPACE_DIR, name)
-    if os.path.exists(path):
-        shutil.rmtree(path)
+    if os.path.exists(path): shutil.rmtree(path)
 
 # --- SIDEBAR ---
 with st.sidebar:
@@ -100,12 +121,11 @@ with st.sidebar:
     if not backend_online:
         st.error("Backend offline.")
         st.stop()
-
     vram_used = gpu_info["vram_used"]
     vram_total = gpu_info["vram_total"]
     vram_pct = min(vram_used / vram_total, 1.0) if vram_total > 0 else 0.0
     st.progress(vram_pct, text=f"VRAM: {vram_used} / {vram_total} MiB")
-    
+
     st.divider()
     selected_label = st.selectbox("Motor", list(MODELS.keys()), disabled=is_loaded)
     model_cfg = MODELS[selected_label]
@@ -123,21 +143,16 @@ with st.sidebar:
     st.divider()
     temperature = st.slider("Temperatura", 0.0, 1.2, 0.3, 0.05)
     repeat_penalty = st.slider("Repeat Penalty", 1.0, 1.5, 1.12, 0.02)
-    max_tokens = st.slider("Max Tokens", 256, 2048, 1024, 128)
+    max_tokens = st.slider("Max Tokens", 256, 3072, 1536, 128)
 
 # --- ESTRUCTURA MODULAR ---
-tab_workspaces, tab_casos, tab_rag = st.tabs([
-    "💬 Workspaces Dinámicos", 
-    "📂 Procesamiento de Casos",
-    "📚 RAG (ChromaDB)"
-])
+tab_workspaces, tab_casos, tab_rag = st.tabs(["💬 Workspaces", "📂 Procesamiento de Casos", "📚 RAG (ChromaDB)"])
 
 # ==========================================
-# MÓDULO 1: WORKSPACES (CHAT)
+# MÓDULO 1: WORKSPACES
 # ==========================================
 with tab_workspaces:
     st.title("🧠 Workspaces Dinámicos")
-
     col1, col2 = st.columns([3, 1])
     with col1:
         workspaces = get_workspaces()
@@ -147,19 +162,14 @@ with tab_workspaces:
         if st.button("Crear") and new_ws_name:
             create_workspace(new_ws_name)
             st.rerun()
-
     if not current_ws:
         st.info("Crea un workspace para comenzar.")
     else:
         master_prompt, shared_context, chat_history = load_workspace(current_ws)
-
         with st.expander("⚙️ ADN y Memoria del Proyecto", expanded=False):
             c1, c2 = st.columns(2)
-            with c1:
-                new_master = st.text_area("Master Prompt (Leyes Inmutables)", value=master_prompt, height=250)
-            with c2:
-                new_context = st.text_area("Memoria Dinámica (Editable por LLM y Usuario)", value=shared_context, height=250)
-            
+            with c1: new_master = st.text_area("Master Prompt", value=master_prompt, height=250)
+            with c2: new_context = st.text_area("Memoria Dinámica", value=shared_context, height=250)
             col_save, col_del = st.columns([4, 1])
             with col_save:
                 if st.button("💾 Guardar Manualmente", use_container_width=True):
@@ -170,48 +180,33 @@ with tab_workspaces:
                 if st.button("⚠️ Eliminar Workspace", type="primary", use_container_width=True):
                     delete_workspace(current_ws)
                     st.rerun()
-
         st.divider()
-
         if not is_loaded:
             st.warning("⚡ Inyecta el modelo en VRAM para conversar.")
         else:
             for msg in chat_history:
-                with st.chat_message(msg["role"]):
-                    st.markdown(msg["content"])
-
+                with st.chat_message(msg["role"]): st.markdown(msg["content"])
             if user_prompt := st.chat_input("Instrucción al modelo..."):
                 append_history(current_ws, "user", user_prompt)
-                with st.chat_message("user"):
-                    st.markdown(user_prompt)
-
+                with st.chat_message("user"): st.markdown(user_prompt)
                 unified_system = f"{new_master}\n\n=== CONTEXTO DINÁMICO ACTUAL ===\n{new_context}"
                 payload_messages = [{"role": "system", "content": unified_system}] + chat_history + [{"role": "user", "content": user_prompt}]
-
                 with st.chat_message("assistant"):
                     placeholder = st.empty()
                     full_response = ""
                     try:
-                        with requests.post(
-                            f"{API_URL}/chat_stream",
-                            json={"messages": payload_messages, "max_tokens": max_tokens, "temperature": temperature, "repeat_penalty": repeat_penalty},
-                            stream=True
-                        ) as r:
+                        with requests.post(f"{API_URL}/chat_stream", json={"messages": payload_messages, "max_tokens": max_tokens, "temperature": temperature, "repeat_penalty": repeat_penalty}, stream=True) as r:
                             if r.status_code == 200:
                                 for line in r.iter_lines():
                                     if line:
                                         data = json.loads(line.decode("utf-8"))
                                         full_response += data.get("token", "")
                                         placeholder.markdown(full_response + "▌")
-                                
                                 memory_match = re.search(r'<MEMORIA>(.*?)</MEMORIA>', full_response, re.DOTALL | re.IGNORECASE)
-                                
                                 if memory_match:
                                     extracted_memory = memory_match.group(1).strip()
                                     clean_response = re.sub(r'<MEMORIA>.*?</MEMORIA>', '', full_response, flags=re.DOTALL | re.IGNORECASE).strip()
-                                    
                                     save_workspace_files(current_ws, new_master, extracted_memory)
-                                    
                                     placeholder.markdown(clean_response)
                                     append_history(current_ws, "assistant", clean_response)
                                     st.toast("🧠 El modelo ha reescrito su propia memoria.")
@@ -225,73 +220,93 @@ with tab_workspaces:
                         st.error(f"Error: {str(e)}")
 
 # ==========================================
-# MÓDULO 2: PROCESAMIENTO DE CASOS (LOTES)
+# MÓDULO 2: PROCESAMIENTO DE CASOS (LOTES MULTIFORMATO)
 # ==========================================
 with tab_casos:
-    st.header("⚙️ Motor de Procesamiento Estructurado (Lotes)")
-    st.caption("Ingesta automatizada de evaluaciones, contexto y llenado de planes de intervención.")
-    
+    st.header("⚙️ Motor de Procesamiento Estructurado (DOCX/PDF/TXT)")
+    st.caption("Ingesta automatizada. Genera Markdown y DOCX formateado.")
+
     c1, c2 = st.columns(2)
-    with c1:
-        st.code(f"Carpeta de entrada: {CASOS_IN}", language="bash")
-    with c2:
-        st.code(f"Carpeta de salida: {CASOS_OUT}", language="bash")
+    with c1: st.code(f"IN: {CASOS_IN}", language="bash")
+    with c2: st.code(f"OUT: {CASOS_OUT}", language="bash")
+
+    # --- GESTIÓN PERSISTENTE DE LA RECETA ---
+    RECETA_PATH = os.path.join(WORKSPACE_DIR, "receta_casos_master.txt")
+    if not os.path.exists(RECETA_PATH):
+        with open(RECETA_PATH, "w", encoding="utf-8") as f:
+            f.write(
+                "Eres un especialista en sistematización de datos de Educación Especial. "
+                "Tu única tarea es leer los documentos de entrada (evaluación, contexto) y extraer los datos "
+                "para rellenar estrictamente las tablas Markdown proporcionadas en la Plantilla C.\n\n"
+                "REGLAS CRÍTICAS:\n"
+                "1. NO alteres la estructura de las tablas Markdown (| :--- |).\n"
+                "2. NO envuelvas tu respuesta en bloques de código (```).\n"
+                "3. Clasifica la información correctamente en BAP y NE.\n"
+                "4. Si no hay información para un campo, escribe \"N/A\".\n"
+                "5. Devuelve ÚNICAMENTE la plantilla rellenada. Cero comentarios, cero saludos."
+            )
+
+    with open(RECETA_PATH, "r", encoding="utf-8") as f:
+        saved_receta = f.read()
 
     with st.expander("📝 Configuración de la Receta (Prompt Maestro de Llenado)", expanded=False):
         sys_prompt_casos = st.text_area(
             "Instrucciones estrictas para el LLM",
-            value="Eres un asistente técnico de análisis de casos. Tu única tarea es leer los Documentos de Entrada (ej. evaluación psicopedagógica, contexto) y utilizar esa información para rellenar estrictamente los campos de la Plantilla. NO agregues saludos ni texto conversacional. NO inventes información. Devuelve ÚNICAMENTE la plantilla rellenada.",
-            height=150
+            value=saved_receta,
+            height=200
         )
-    
+        if st.button("💾 Guardar Receta Permanentemente", use_container_width=True):
+            with open(RECETA_PATH, "w", encoding="utf-8") as f:
+                f.write(sys_prompt_casos)
+            st.success("Receta actualizada en disco.")
+            st.rerun()
+
+    st.info("💡 **Consejo de Formato Institucional:** Si colocas un archivo llamado `plantilla_estilos.docx` vacío en la carpeta de entrada, el sistema lo usará como molde para generar los DOCX de salida.")
+
     if st.button("🔍 Escanear Carpeta de Entrada"):
         casos_agrupados = {}
         if os.path.exists(CASOS_IN):
             for filename in os.listdir(CASOS_IN):
-                if not filename.endswith(('.txt', '.md')): continue
-                
+                if not filename.endswith(('.txt', '.md', '.pdf', '.docx')): continue
+                if filename == "plantilla_estilos.docx": continue
+
                 match = re.match(r"^(\d{5})([A-Z])_", filename)
                 if match:
                     folio = match.group(1)
                     tipo = match.group(2)
-                    if folio not in casos_agrupados:
-                        casos_agrupados[folio] = {}
+                    if folio not in casos_agrupados: casos_agrupados[folio] = {}
                     casos_agrupados[folio][tipo] = os.path.join(CASOS_IN, filename)
-        
+
         if not casos_agrupados:
-            st.warning("No se encontraron archivos con el formato correcto (ej: 00001A_doc.txt).")
+            st.warning("No se encontraron archivos con prefijo de folio (ej: 00001A_doc.pdf).")
         else:
             st.session_state.casos_detectados = casos_agrupados
             st.success(f"Se detectaron {len(casos_agrupados)} folios listos para procesar.")
 
     if "casos_detectados" in st.session_state and st.session_state.casos_detectados:
         for folio, docs in st.session_state.casos_detectados.items():
-            st.markdown(f"**Folio: `{folio}`** — Documentos detectados: `{', '.join(docs.keys())}`")
-            
-        if st.button("🚀 Procesar Lote Completo", type="primary"):
+            archivos_str = ", ".join([f"{t} ({os.path.basename(r).split('.')[-1]})" for t, r in docs.items()])
+            st.markdown(f"**Folio: `{folio}`** — Detectados: `{archivos_str}`")
+
+        if st.button("🚀 Procesar Lote Completo (PDF/DOCX -> IA -> DOCX)", type="primary"):
             if not is_loaded:
-                st.error("⚡ Debes inyectar un modelo en VRAM desde el panel izquierdo primero.")
+                st.error("⚡ Debes inyectar un modelo en VRAM primero.")
             else:
                 progress_bar = st.progress(0)
                 total_casos = len(st.session_state.casos_detectados)
-                
+
                 for i, (folio, docs) in enumerate(st.session_state.casos_detectados.items()):
-                    st.toast(f"Procesando folio {folio}...")
-                    
+                    st.toast(f"Extrayendo texto y procesando folio {folio}...")
+
                     contenido_docs = {}
                     for tipo, ruta in docs.items():
-                        try:
-                            with open(ruta, "r", encoding="utf-8") as f:
-                                contenido_docs[tipo] = f.read()
-                        except Exception as e:
-                            st.error(f"Error al leer {ruta}: {e}")
-                    
+                        contenido_docs[tipo] = extraer_texto(ruta)
+
                     user_prompt = f"=== CASO FOLIO {folio} ===\n\n"
-                    
                     for tipo in sorted(contenido_docs.keys()):
-                        if tipo != 'C': 
+                        if tipo != 'C':
                             user_prompt += f"--- DOCUMENTO TIPO {tipo} (Entrada) ---\n{contenido_docs[tipo]}\n\n"
-                            
+
                     if 'C' in contenido_docs:
                         user_prompt += f"--- PLANTILLA A RELLENAR (Documento C) ---\n{contenido_docs['C']}\n"
                     else:
@@ -304,10 +319,10 @@ with tab_casos:
                             {"role": "user", "content": user_prompt}
                         ],
                         "max_tokens": max_tokens,
-                        "temperature": 0.1, 
+                        "temperature": 0.1,
                         "repeat_penalty": 1.15
                     }
-                    
+
                     try:
                         with requests.post(f"{API_URL}/chat_stream", json=payload, stream=True) as r:
                             full_output = ""
@@ -315,20 +330,39 @@ with tab_casos:
                                 if line:
                                     data = json.loads(line.decode("utf-8"))
                                     full_output += data.get("token", "")
-                            
-                            out_path = os.path.join(CASOS_OUT, f"{folio}_Plan_Generado.md")
-                            with open(out_path, "w", encoding="utf-8") as f_out:
+
+                            # Limpiar bloques de código y guiones largos
+                            full_output = full_output.strip()
+                            full_output = re.sub(r'^```[a-zA-Z]*\n', '', full_output)
+                            full_output = re.sub(r'\n```$', '', full_output)
+                            full_output = full_output.replace("—", "-").replace("–", "-")
+
+                            out_path_md = os.path.join(CASOS_OUT, f"{folio}_Plan_Generado.md")
+                            with open(out_path_md, "w", encoding="utf-8") as f_out:
                                 f_out.write(full_output)
-                                
+
+                            out_path_docx = os.path.join(CASOS_OUT, f"{folio}_Plan_Generado.docx")
+                            ref_doc = os.path.join(CASOS_IN, "plantilla_estilos.docx")
+                            extra_args = [f'--reference-doc={ref_doc}'] if os.path.exists(ref_doc) else []
+
+                            try:
+                                pypandoc.convert_text(
+                                    full_output,
+                                    'docx',
+                                    format='gfm',
+                                    outputfile=out_path_docx,
+                                    extra_args=extra_args
+                                )
+                                st.toast(f"✅ {folio} exportado a DOCX exitosamente.")
+                            except Exception as e:
+                                st.warning(f"No se pudo crear DOCX para {folio}. Error: {e}")
+
                     except Exception as e:
                         st.error(f"Fallo en inferencia para {folio}: {e}")
-                    
-                    progress_bar.progress((i + 1) / total_casos)
-                
-                st.success(f"✅ Lote procesado con éxito. Revisa la carpeta: {CASOS_OUT}")
 
-# ==========================================
-# MÓDULO 3: RAG (PENDIENTE)
-# ==========================================
+                    progress_bar.progress((i + 1) / total_casos)
+
+                st.success("✅ Lote procesado. Revisa la carpeta de salida.")
+
 with tab_rag:
     st.info("Espacio reservado para ChromaDB y vectorización de PDFs.")

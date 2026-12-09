@@ -112,4 +112,5 @@ Lanza el sistema completo con el script unificado:
 chmod +x start.sh
 ./start.sh
 ```
+
 El Dashboard estará disponible en `http://localhost:8501`.
