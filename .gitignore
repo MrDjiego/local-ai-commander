@@ -34,3 +34,10 @@ __MACOSX/
 # =========================
 casos_input/
 casos_output/
+
+# Logs y salidas de benchmark
+backend.log
+benchmark_results.json
+benchmark_report.md
+chroma_db/
+rag_docs/

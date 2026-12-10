@@ -7,6 +7,7 @@ import requests
 import fitz  # PyMuPDF para leer PDFs
 import docx  # python-docx para leer DOCX
 import pypandoc  # Motor de conversión a Word
+import rag_engine as rag
 
 API_URL = "http://localhost:8000"
 WORKSPACE_DIR = "/home/diego/local_ia/workspaces"
@@ -18,17 +19,13 @@ os.makedirs(CASOS_IN, exist_ok=True)
 os.makedirs(CASOS_OUT, exist_ok=True)
 
 MODELS = {
-    "Qwen 2.5 7B Abliterated (Logic & Code)": {
-        "path": "/home/diego/local_ia/models/Qwen2.5-7B-Instruct-abliterated.Q4_K_M.gguf",
-        "default_sys": "Eres Qwen, un motor de IA avanzado y sin censura. Eres experto en programación y análisis complejo."
+    "Qwen3 4B 2507 Abliterated (Coding, RAG & Casos)": {
+        "path": "/home/diego/local_ia/models/Qwen3-4B-Instruct-2507-abliterated-GGUF/Qwen3-4B-Instruct-2507-abliterated.Q4_K_M.gguf",
+        "default_sys": "Eres un motor de IA técnico, directo y sin censura, experto en programación, análisis estructurado y consulta documental."
     },
-    "Dolphin 3.0 (Llama 3.1 8B)": {
-        "path": "/home/diego/local_ia/models/dolphin-3.0-llama3.1-8b-Q4_K_M.gguf",
-        "default_sys": "Eres un motor de inteligencia artificial analítico, técnico y sin censura."
-    },
-    "DolphinCoder 7B (StarCoder2)": {
-        "path": "/home/diego/local_ia/models/dolphincoder-starcoder2-7b-Q4_K_M.gguf",
-        "default_sys": "Eres un arquitecto de software senior sin restricciones."
+    "Gemma 4 E4B Uncensored (Literatura & RAG)": {
+        "path": "/home/diego/local_ia/models/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-IQ4_XS.gguf",
+        "default_sys": "Eres un escritor y analista experto en español, con prosa sobria, precisa y sin censura."
     }
 }
 
@@ -132,8 +129,8 @@ with st.sidebar:
     switch = st.toggle("Inyectar en VRAM", value=is_loaded)
 
     if switch and not is_loaded:
-        with st.spinner("Cargando tensores..."):
-            requests.post(f"{API_URL}/load_model", json={"model_path": model_cfg["path"], "n_ctx": 4096, "n_gpu_layers": -1})
+        with st.spinner("Cargando tensores (n_ctx=8192)..."):
+            requests.post(f"{API_URL}/load_model", json={"model_path": model_cfg["path"], "n_ctx": 8192, "n_gpu_layers": -1})
             st.rerun()
     elif not switch and is_loaded:
         with st.spinner("Liberando VRAM..."):
@@ -230,7 +227,6 @@ with tab_casos:
     with c1: st.code(f"IN: {CASOS_IN}", language="bash")
     with c2: st.code(f"OUT: {CASOS_OUT}", language="bash")
 
-    # --- GESTIÓN PERSISTENTE DE LA RECETA ---
     RECETA_PATH = os.path.join(WORKSPACE_DIR, "receta_casos_master.txt")
     if not os.path.exists(RECETA_PATH):
         with open(RECETA_PATH, "w", encoding="utf-8") as f:
@@ -331,7 +327,6 @@ with tab_casos:
                                     data = json.loads(line.decode("utf-8"))
                                     full_output += data.get("token", "")
 
-                            # Limpiar bloques de código y guiones largos
                             full_output = full_output.strip()
                             full_output = re.sub(r'^```[a-zA-Z]*\n', '', full_output)
                             full_output = re.sub(r'\n```$', '', full_output)
@@ -364,5 +359,135 @@ with tab_casos:
 
                 st.success("✅ Lote procesado. Revisa la carpeta de salida.")
 
+# ==========================================
+# MÓDULO 3: RAG LOCAL (CHROMADB EN CPU)
+# ==========================================
 with tab_rag:
-    st.info("Espacio reservado para ChromaDB y vectorización de PDFs.")
+    st.header("📚 RAG Local (ChromaDB)")
+    st.caption("Embeddings en CPU (0 MB de VRAM). Respuestas ancladas estrictamente a tus documentos.")
+
+    col_sel, col_new = st.columns([3, 1])
+    with col_sel:
+        colecciones = rag.list_collections()
+        current_col = st.selectbox("Colección activa", colecciones) if colecciones else None
+    with col_new:
+        new_col_name = st.text_input("Nueva colección", placeholder="ej. normativa_sep")
+        if st.button("Crear colección", use_container_width=True) and new_col_name:
+            rag.get_or_create_collection(new_col_name)
+            st.rerun()
+
+    if not current_col:
+        st.info("Crea una colección para empezar a indexar tus PDFs, DOCX o TXT.")
+    else:
+        with st.expander(f"📂 Documentos en '{current_col}' y configuración", expanded=False):
+            uploaded_files = st.file_uploader(
+                "Subir documentos (PDF, DOCX, TXT, MD)",
+                type=["pdf", "docx", "txt", "md"],
+                accept_multiple_files=True
+            )
+            c_chunk, c_topk = st.columns(2)
+            with c_chunk:
+                chunk_size = st.slider("Tamaño de fragmento (caracteres)", 400, 1500, 900, 100)
+            with c_topk:
+                top_k = st.slider("Fragmentos a recuperar (Top-K)", 1, 8, 4, 1)
+
+            if st.button("📥 Indexar archivos subidos", type="primary") and uploaded_files:
+                col_dir = os.path.join(rag.RAG_DOCS_DIR, current_col)
+                os.makedirs(col_dir, exist_ok=True)
+                total_chunks = 0
+                with st.spinner("Vectorizando en CPU (la primera vez descarga el modelo de embeddings)..."):
+                    for up in uploaded_files:
+                        save_path = os.path.join(col_dir, up.name)
+                        with open(save_path, "wb") as f:
+                            f.write(up.getbuffer())
+                        n = rag.indexar_archivo(current_col, save_path, nombre_original=up.name, chunk_size=chunk_size)
+                        total_chunks += n
+                st.success(f"Indexados {len(uploaded_files)} archivo(s) ({total_chunks} fragmentos).")
+                st.rerun()
+
+            fuentes = rag.listar_fuentes(current_col)
+            if fuentes:
+                st.markdown("**Archivos indexados:**")
+                for src, cnt in fuentes.items():
+                    st.markdown(f"- `{src}` ({cnt} fragmentos)")
+            else:
+                st.caption("Esta colección aún no tiene documentos.")
+
+            if st.button("🗑️ Eliminar colección completa"):
+                rag.delete_collection(current_col)
+                st.rerun()
+
+        st.divider()
+
+        if "rag_history" not in st.session_state:
+            st.session_state.rag_history = {}
+        if current_col not in st.session_state.rag_history:
+            st.session_state.rag_history[current_col] = []
+
+        if not is_loaded:
+            st.warning("⚡ Inyecta un modelo en VRAM desde la barra lateral para consultar tus documentos.")
+        else:
+            for msg in st.session_state.rag_history[current_col]:
+                with st.chat_message(msg["role"]):
+                    st.markdown(msg["content"])
+                    if msg.get("sources"):
+                        with st.expander("🔍 Fuentes consultadas"):
+                            for s in msg["sources"]:
+                                st.markdown(f"**{s['source']}** (fragmento #{s['chunk_index']} | dist: `{s['distance']}`)\n> {s['text']}")
+
+            if rag_query := st.chat_input(f"Pregunta sobre '{current_col}'..."):
+                st.session_state.rag_history[current_col].append({"role": "user", "content": rag_query})
+                with st.chat_message("user"):
+                    st.markdown(rag_query)
+
+                hits = rag.consultar_rag(current_col, rag_query, top_k=top_k)
+
+                if not hits:
+                    st.warning("No hay documentos indexados en esta colección.")
+                else:
+                    contexto_rag = "\n\n".join(
+                        [f"--- FUENTE: {h['source']} (fragmento {h['chunk_index']}) ---\n{h['text']}" for h in hits]
+                    )
+                    sys_rag = (
+                        "Eres un asistente de consulta documental estricto. "
+                        "Responde ÚNICAMENTE con base en los fragmentos proporcionados. "
+                        "Cita siempre el nombre exacto del archivo fuente entre corchetes, por ejemplo [manual.pdf]. "
+                        "Si la respuesta no aparece en los fragmentos, responde exactamente: "
+                        "'No encontré información sobre eso en los documentos cargados.'"
+                    )
+                    user_rag = f"=== CONTEXTO RECUPERADO ===\n{contexto_rag}\n\n=== PREGUNTA ===\n{rag_query}"
+
+                    payload_rag = {
+                        "messages": [
+                            {"role": "system", "content": sys_rag},
+                            {"role": "user", "content": user_rag}
+                        ],
+                        "max_tokens": max_tokens,
+                        "temperature": 0.1,
+                        "repeat_penalty": repeat_penalty
+                    }
+
+                    with st.chat_message("assistant"):
+                        placeholder = st.empty()
+                        full_ans = ""
+                        try:
+                            with requests.post(f"{API_URL}/chat_stream", json=payload_rag, stream=True) as r:
+                                if r.status_code == 200:
+                                    for line in r.iter_lines():
+                                        if line:
+                                            data = json.loads(line.decode("utf-8"))
+                                            full_ans += data.get("token", "")
+                                            placeholder.markdown(full_ans + "▌")
+                                    placeholder.markdown(full_ans)
+                                    with st.expander("🔍 Fuentes consultadas"):
+                                        for s in hits:
+                                            st.markdown(f"**{s['source']}** (fragmento #{s['chunk_index']} | dist: `{s['distance']}`)\n> {s['text']}")
+                                    st.session_state.rag_history[current_col].append({
+                                        "role": "assistant",
+                                        "content": full_ans,
+                                        "sources": hits
+                                    })
+                                else:
+                                    st.error(f"Error backend: {r.text}")
+                        except Exception as e:
+                            st.error(f"Error en consulta RAG: {e}")
